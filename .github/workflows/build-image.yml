@@ -20,6 +20,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/autoclip
+
 jobs:
   get-latest-tag:
     name: Get latest tag
@@ -54,7 +57,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -87,45 +90,49 @@ jobs:
       addtag: ${{ steps.sync.outputs.addtag }}
       should_build: ${{ steps.sync.outputs.should_build }}
 
-  build-docker-image:
+  build-arch:
     needs: get-latest-tag
     if: needs.get-latest-tag.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
     steps:
       - name: Checkout upstream AutoClip
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: zhouxiaoka/autoclip
           ref: ${{ needs.get-latest-tag.outputs.tag }}
           fetch-depth: 1
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login to ghcr.io
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
         with:
-          images: |
-            ghcr.io/${{ github.repository_owner }}/autoclip
-          tags: |
-            type=raw,value=${{ needs.get-latest-tag.outputs.tag }}
-            type=raw,value=${{ needs.get-latest-tag.outputs.version }}
-            type=raw,value=v${{ needs.get-latest-tag.outputs.version }}
-            type=raw,value=latest,enable=${{ github.event_name != 'workflow_dispatch' || inputs.tag == '' }}
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
           labels: |
             org.opencontainers.image.title=AutoClip
             org.opencontainers.image.description=Docker image for AutoClip (zhouxiaoka/autoclip)
@@ -133,16 +140,73 @@ jobs:
             org.opencontainers.image.url=https://github.com/zhouxiaoka/autoclip
             org.opencontainers.image.licenses=MIT
             org.opencontainers.image.version=${{ needs.get-latest-tag.outputs.version }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=autoclip-${{ matrix.arch }}
+          cache-to: type=gha,scope=autoclip-${{ matrix.arch }},mode=max
 
-      - name: Build and push Docker image to ghcr.io
-        uses: docker/build-push-action@v6
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
         with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifests:
+    needs:
+      - get-latest-tag
+      - build-arch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ needs.get-latest-tag.outputs.tag }}
+            type=raw,value=${{ needs.get-latest-tag.outputs.version }}
+            type=raw,value=v${{ needs.get-latest-tag.outputs.version }}
+            type=raw,value=latest,enable=${{ github.event_name != 'workflow_dispatch' || inputs.tag == '' }}
+
+      - name: Create and push multi-arch manifest
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          tags=()
+          while IFS= read -r t; do
+            [[ -n "$t" ]] && tags+=(-t "$t")
+          done <<< "${{ steps.meta.outputs.tags }}"
+          digests=()
+          for f in *; do
+            digests+=("${IMAGE_NAME}@sha256:${f}")
+          done
+          docker buildx imagetools create "${tags[@]}" "${digests[@]}"
+          docker buildx imagetools inspect "${IMAGE_NAME}:${{ needs.get-latest-tag.outputs.tag }}"
