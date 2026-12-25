@@ -1,0 +1,148 @@
+name: Build and push AutoClip Docker image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build e.g. v1.8.2; leave empty to auto-detect latest"
+        required: false
+        default: ""
+        type: string
+      force:
+        description: "Force rebuild even if tag already exists in this repository"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: "11 */6 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  get-latest-tag:
+    name: Get latest tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve upstream release tag
+        id: upstream
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            releases_json=$(curl -fsSL \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/zhouxiaoka/autoclip/releases?per_page=20")
+            tag=$(printf '%s' "$releases_json" | jq -r '.[] | select(.draft == false and .prerelease == false) | .tag_name' | head -n 1)
+          fi
+
+          if [[ -z "$tag" || "$tag" == "null" ]]; then
+            echo "::error::Could not find any published release in zhouxiaoka/autoclip."
+            exit 1
+          fi
+
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync tag
+        id: sync
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git config --local user.email "github-actions[bot]@users.noreply.github.com"
+            git config --local user.name "github-actions[bot]"
+            git tag "$TAG"
+            git push origin "refs/tags/$TAG"
+            echo "addtag=true" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$INPUT_FORCE" == "true" || -n "$INPUT_TAG" ]]; then
+            echo "addtag=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "addtag=false" >> "$GITHUB_OUTPUT"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+      version: ${{ steps.upstream.outputs.version }}
+      addtag: ${{ steps.sync.outputs.addtag }}
+      should_build: ${{ steps.sync.outputs.should_build }}
+
+  build-docker-image:
+    needs: get-latest-tag
+    if: needs.get-latest-tag.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout upstream AutoClip
+        uses: actions/checkout@v4
+        with:
+          repository: zhouxiaoka/autoclip
+          ref: ${{ needs.get-latest-tag.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/${{ github.repository_owner }}/autoclip
+          tags: |
+            type=raw,value=${{ needs.get-latest-tag.outputs.tag }}
+            type=raw,value=${{ needs.get-latest-tag.outputs.version }}
+            type=raw,value=v${{ needs.get-latest-tag.outputs.version }}
+            type=raw,value=latest,enable=${{ github.event_name != 'workflow_dispatch' || inputs.tag == '' }}
+          labels: |
+            org.opencontainers.image.title=AutoClip
+            org.opencontainers.image.description=Docker image for AutoClip (zhouxiaoka/autoclip)
+            org.opencontainers.image.source=https://github.com/yangchuansheng/autoclip-docker
+            org.opencontainers.image.url=https://github.com/zhouxiaoka/autoclip
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ needs.get-latest-tag.outputs.version }}
+
+      - name: Build and push Docker image to ghcr.io
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,30 @@
+services:
+  autoclip:
+    image: ghcr.io/yangchuansheng/autoclip:latest
+    container_name: autoclip
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: sqlite:///./data/autoclip.db
+      AUTOCLIP_DATA_DIR: /app/data
+      ENVIRONMENT: production
+      DEBUG: "false"
+      LOG_LEVEL: INFO
+      LLM_PROVIDER: ${LLM_PROVIDER:-dashscope}
+      API_MODEL_NAME: ${API_MODEL_NAME:-qwen-plus}
+      API_DASHSCOPE_API_KEY: ${API_DASHSCOPE_API_KEY:-}
+      API_OPENAI_API_KEY: ${API_OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      AUTOCLIP_ALLOWED_ORIGINS: ${AUTOCLIP_ALLOWED_ORIGINS:-http://localhost:8000}
+      AUTOCLIP_ALLOWED_HOSTS: ${AUTOCLIP_ALLOWED_HOSTS:-localhost,127.0.0.1}
+      AUTOCLIP_API_TOKEN: ${AUTOCLIP_API_TOKEN:-}
+    volumes:
+      - autoclip-data:/app/data
+      - autoclip-logs:/app/logs
+      - autoclip-uploads:/app/uploads
+
+volumes:
+  autoclip-data:
+  autoclip-logs:
+  autoclip-uploads:

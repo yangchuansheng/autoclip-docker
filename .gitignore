@@ -1,0 +1,6 @@
+.env
+.env.local
+data/
+logs/
+uploads/
+.DS_Store
